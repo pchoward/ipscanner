@@ -17,6 +17,8 @@ from . import __version__
 from .core import (DATA_DIR, DEFAULT_PORTS, OUI_CACHE, HTTP_PORTS, IS_MAC, IS_WIN, HostResult,
                    ScanOptions, Scanner, default_range, export, local_networks,
                    oui_db_size, parse_ports, parse_targets, update_oui_db, wake_on_lan)
+from .devices import DeviceDB, device_key
+from .discovery import send_arp_available
 
 SETTINGS_FILE = DATA_DIR / "settings.json"
 
@@ -24,6 +26,7 @@ COLUMNS = [  # id, heading, width, anchor
     ("status", "Status", 70, "w"),
     ("ip", "IP Address", 115, "w"),
     ("name", "Name", 190, "w"),
+    ("device", "Device", 200, "w"),
     ("mac", "MAC Address", 135, "w"),
     ("vendor", "Manufacturer", 190, "w"),
     ("rtt", "Ping", 80, "e"),
@@ -31,16 +34,26 @@ COLUMNS = [  # id, heading, width, anchor
     ("ports", "Open Ports", 210, "w"),
     ("workgroup", "Workgroup", 100, "w"),
     ("http", "Web", 200, "w"),
+    ("first", "First seen", 145, "w"),
 ]
+AUTO_RESCAN_CHOICES = [0, 1, 5, 15, 30, 60]  # minutes
+
+
+def _fmt_time(ts: float | None) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
 
 
 def _cell(r: HostResult, col: str) -> str:
     if col == "status":
-        return "● Online" if r.alive else "○ Offline"
+        if not r.alive:
+            return "○ Offline"
+        return "★ New" if r.is_new else "● Online"
+    if col == "first":
+        return _fmt_time(r.first_seen)
     if col == "rtt":
         return "" if r.rtt_ms is None else f"{r.rtt_ms:g} ms"
     return {
-        "ip": r.ip, "name": r.name, "mac": r.mac, "vendor": r.vendor, "os": r.os_guess,
+        "ip": r.ip, "name": r.name, "device": r.device, "mac": r.mac, "vendor": r.vendor, "os": r.os_guess,
         "ports": r.ports_text, "workgroup": r.workgroup, "http": r.http_title,
     }[col]
 
@@ -51,7 +64,9 @@ def _sort_key(r: HostResult, col: str):
     if col == "rtt":
         return r.rtt_ms if r.rtt_ms is not None else float("inf")
     if col == "status":
-        return (not r.alive, int(ipaddress.IPv4Address(r.ip)))
+        return (not r.alive, not r.is_new, int(ipaddress.IPv4Address(r.ip)))
+    if col == "first":
+        return r.first_seen or float("inf")
     if col == "ports":
         return (-len(r.open_ports), r.open_ports)
     v = _cell(r, col).lower()
@@ -105,6 +120,16 @@ class App(tk.Tk):
         self.scan_started = 0.0
         self.sort_col, self.sort_rev = "ip", False
         self.settings = self._load_settings()
+        try:
+            self.db: DeviceDB | None = DeviceDB()
+        except Exception:  # history is a bonus; never stop the app over it
+            self.db = None
+        self.scan_wall = 0.0          # wall-clock start of the current scan
+        self.baseline = False         # first scan ever: don't flag everything as new
+        self.new_devices: list[HostResult] = []
+        self.auto_job: str | None = None
+        self.next_scan_at: float | None = None
+        self.hidden_cols = set(self.settings.get("hidden_columns", ["workgroup"]))
 
         self._style()
         self._build_menu()
@@ -112,6 +137,7 @@ class App(tk.Tk):
         self._build_table()
         self._build_statusbar()
         self._build_context_menu()
+        self._apply_columns()
 
         self.bind("<Return>", lambda e: self.toggle_scan())
         self.bind("<F5>", lambda e: self.toggle_scan())
@@ -119,6 +145,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._drain_events)
         self.after(700, self._offer_vendor_db)
+        self.after(1000, self._tick)
 
     def _offer_vendor_db(self) -> None:
         if OUI_CACHE.exists() or self.settings.get("oui_declined"):
@@ -154,6 +181,15 @@ class App(tk.Tk):
         v.add_checkbutton(label="Show offline hosts", variable=self.show_dead,
                           command=self.refresh_table)
         v.add_command(label="Clear results", command=self.clear)
+        cols = tk.Menu(v, tearoff=False)
+        self.col_vars: dict[str, tk.BooleanVar] = {}
+        for cid, heading, *_ in COLUMNS:
+            if cid in ("ip",):
+                continue
+            var = tk.BooleanVar(value=cid not in self.hidden_cols)
+            self.col_vars[cid] = var
+            cols.add_checkbutton(label=heading, variable=var, command=self._columns_changed)
+        v.add_cascade(label="Columns", menu=cols)
         bar.add_cascade(label="View", menu=v)
 
         s = tk.Menu(bar, tearoff=False)
@@ -168,12 +204,37 @@ class App(tk.Tk):
         s.add_checkbutton(label="Bonjour/mDNS names (Apple, printers, Linux)",
                           variable=self.opt_mdns)
         s.add_checkbutton(label="Fetch web page titles", variable=self.opt_http)
+        self.opt_upnp = tk.BooleanVar(value=self.settings.get("upnp", True))
+        self.opt_snmp = tk.BooleanVar(value=self.settings.get("snmp", True))
+        self.opt_banners = tk.BooleanVar(value=self.settings.get("banners", True))
+        self.opt_arp = tk.BooleanVar(value=self.settings.get("arp_requests", True))
+        self.snmp_community = self.settings.get("snmp_community", "public")
+        s.add_checkbutton(label="UPnP device names and models (TVs, media, routers)",
+                          variable=self.opt_upnp)
+        s.add_checkbutton(label="SNMP (routers, switches, printers, NAS)", variable=self.opt_snmp)
+        s.add_checkbutton(label="Service versions (SSH, FTP, mail, databases…)",
+                          variable=self.opt_banners)
+        if send_arp_available():
+            s.add_checkbutton(label="ARP requests (find silent devices on the LAN)",
+                              variable=self.opt_arp)
+        s.add_command(label="SNMP community…", command=self.set_snmp_community)
+        s.add_separator()
+        auto = tk.Menu(s, tearoff=False)
+        self.auto_minutes = tk.IntVar(value=self.settings.get("auto_rescan", 0))
+        for m in AUTO_RESCAN_CHOICES:
+            auto.add_radiobutton(label="Off" if m == 0 else f"Every {m} minute{'s' * (m > 1)}",
+                                 value=m, variable=self.auto_minutes,
+                                 command=self._auto_rescan_changed)
+        s.add_cascade(label="Auto-rescan", menu=auto)
+        self.opt_alert = tk.BooleanVar(value=self.settings.get("alert_new", True))
+        s.add_checkbutton(label="Alert when a new device joins", variable=self.opt_alert)
         s.add_separator()
         s.add_command(label="Restore default ports", command=lambda: self.ports_var.set(
             ",".join(map(str, DEFAULT_PORTS))))
         bar.add_cascade(label="Options", menu=s)
 
         t = tk.Menu(bar, tearoff=False)
+        t.add_command(label="Known devices…", accelerator="Ctrl+K", command=self.known_devices)
         t.add_command(label="Wake-on-LAN…", command=self.wol_dialog)
         t.add_command(label="Update MAC vendor database", command=self.update_vendors)
         bar.add_cascade(label="Tools", menu=t)
@@ -186,6 +247,7 @@ class App(tk.Tk):
         bar.add_cascade(label="Help", menu=h)
         self.config(menu=bar)
         self.bind("<Control-s>", lambda e: self.export())
+        self.bind("<Control-k>", lambda e: self.known_devices())
 
     def _build_toolbar(self) -> None:
         bar = ttk.Frame(self, padding=(8, 8, 8, 4))
@@ -246,6 +308,8 @@ class App(tk.Tk):
         frame.columnconfigure(0, weight=1)
         self.tree.tag_configure("up", foreground="#0a7d32")
         self.tree.tag_configure("down", foreground="#9a9a9a")
+        self.tree.tag_configure("new", background="#fff1b8", foreground="#7a4b00")
+        self.tree.bind("<F2>", lambda e: self.rename_selected())
         self.tree.bind("<Double-1>", lambda e: self.show_details())
         self.tree.bind("<Button-3>", self._popup)
         self.tree.bind("<Button-2>" if IS_MAC else "<Control-Button-1>", self._popup)
@@ -266,6 +330,7 @@ class App(tk.Tk):
     def _build_context_menu(self) -> None:
         m = tk.Menu(self, tearoff=False)
         m.add_command(label="Details…", command=self.show_details)
+        m.add_command(label="Rename / notes…", accelerator="F2", command=self.rename_selected)
         m.add_command(label="Rescan", command=self.rescan_selected)
         m.add_separator()
         m.add_command(label="Open HTTP", command=lambda: self.open_web("http"))
@@ -304,7 +369,10 @@ class App(tk.Tk):
             threads=max(1, int(self.threads_var.get())),
             timeout_ms=max(50, int(self.timeout_var.get())),
             use_ping=self.opt_ping.get(), resolve_names=self.opt_dns.get(),
-            netbios=self.opt_netbios.get(), mdns=self.opt_mdns.get(), http_titles=self.opt_http.get())
+            netbios=self.opt_netbios.get(), mdns=self.opt_mdns.get(),
+            http_titles=self.opt_http.get(), upnp=self.opt_upnp.get(), snmp=self.opt_snmp.get(),
+            snmp_community=self.snmp_community, banners=self.opt_banners.get(),
+            arp_requests=self.opt_arp.get())
 
     def start_scan(self, targets: list[str] | None = None) -> None:
         try:
@@ -318,11 +386,11 @@ class App(tk.Tk):
             messagebox.showerror("Invalid input", "Enter an IP range to scan.")
             return
         self._save_settings()
-        for ip in targets:  # forget old results for re-scanned addresses
-            if ip in self.results:
-                del self.results[ip]
-                if self.tree.exists(ip):
-                    self.tree.delete(ip)
+        self._cancel_auto_rescan()
+        # Old rows stay visible and are updated in place as fresh results arrive.
+        self.scan_wall = time.time()
+        self.baseline = self.db is not None and self.db.count() == 0
+        self.new_devices = []
 
         self.scanner = Scanner(
             targets, opts,
@@ -349,6 +417,7 @@ class App(tk.Tk):
             for _ in range(500):
                 kind, data = self.events.get_nowait()
                 if kind == "result":
+                    self._record(data)
                     self.results[data.ip] = data
                     self._upsert_row(data)
                 elif kind == "progress":
@@ -371,9 +440,19 @@ class App(tk.Tk):
         self.scan_btn.configure(text="▶  Scan")
         word = "Stopped" if scanner.stopped else "Finished"
         alive = sum(1 for ip in scanner.targets if ip in self.results and self.results[ip].alive)
-        self.status_var.set(f"{word}: {alive} of {len(scanner.targets)} hosts online "
-                            f"({elapsed:.1f}s)")
+        msg = f"{word}: {alive} of {len(scanner.targets)} hosts online ({elapsed:.1f}s)"
+        if self.new_devices:
+            msg += f" · {len(self.new_devices)} new"
+        elif self.baseline:
+            msg += " · devices saved to history"
+        self.status_var.set(msg)
+        self.title(f"NetScan – {len(self.new_devices)} new device(s)" if self.new_devices
+                   else "NetScan")
         self.refresh_table()  # apply sort order to the final list
+        if self.new_devices and self.opt_alert.get():
+            self._alert_new(self.new_devices)
+        if not scanner.stopped:
+            self._schedule_auto_rescan()
 
     # ----------------------------------------------------------------- table
     def _visible(self, r: HostResult) -> bool:
@@ -387,7 +466,7 @@ class App(tk.Tk):
 
     def _upsert_row(self, r: HostResult) -> None:
         values = [_cell(r, c) for c, *_ in COLUMNS]
-        tags = ("up" if r.alive else "down",)
+        tags = self._tags(r)
         if not self._visible(r):
             if self.tree.exists(r.ip):
                 self.tree.delete(r.ip)
@@ -417,15 +496,14 @@ class App(tk.Tk):
         for r in rows:
             if self._visible(r):
                 self.tree.insert("", "end", iid=r.ip, values=[_cell(r, c) for c, *_ in COLUMNS],
-                                 tags=("up" if r.alive else "down",))
+                                 tags=self._tags(r))
         keep = [i for i in sel if self.tree.exists(i)]
         if keep:
             self.tree.selection_set(keep)
         self._update_count()
 
     def _update_count(self) -> None:
-        alive = sum(r.alive for r in self.results.values())
-        self.count_var.set(f"{alive} online · {len(self.tree.get_children())} shown")
+        self._tick(reschedule=False)
 
     def sort_by(self, col: str) -> None:
         if self.sort_col == col:
@@ -569,6 +647,12 @@ class App(tk.Tk):
             ("Ping", "" if r.rtt_ms is None else f"{r.rtt_ms:g} ms"),
             ("TTL", "" if r.ttl is None else str(r.ttl)), ("OS guess", r.os_guess),
             ("Open ports", r.ports_text), ("Web title", r.http_title),
+            ("UPnP name", r.upnp_name), ("UPnP model", r.upnp_model),
+            ("UPnP maker / type", " / ".join(x for x in (r.upnp_manufacturer, r.upnp_type) if x)),
+            ("SNMP name", r.snmp_name), ("SNMP description", r.snmp_descr),
+            ("SNMP location", r.snmp_location), ("Uptime (SNMP)", r.snmp_uptime),
+            ("Your name", r.label), ("Notes", r.notes),
+            ("First seen", _fmt_time(r.first_seen)),
         ]
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill="both", expand=True)
@@ -582,6 +666,226 @@ class App(tk.Tk):
         ttk.Button(frm, text="Close", command=win.destroy).grid(
             row=len(lines), column=1, sticky="e", pady=(10, 0))
         win.bind("<Escape>", lambda e: win.destroy())
+
+    # ------------------------------------------------------- device history
+    def _tags(self, r: HostResult) -> tuple[str, ...]:
+        if not r.alive:
+            return ("down",)
+        return ("new",) if r.is_new else ("up",)
+
+    def _record(self, r: HostResult) -> None:
+        if self.db is None or not r.alive:
+            return
+        try:
+            self.db.record(r, self.scan_wall, self.baseline)
+        except Exception:
+            return
+        if r.is_new and all(n.ip != r.ip for n in self.new_devices):
+            self.new_devices.append(r)
+
+    def rename_selected(self) -> None:
+        r = self._first()
+        if not r:
+            return
+        if self.db is None or not r.alive:
+            messagebox.showinfo("Rename", "Only online devices can be renamed.")
+            return
+        key = device_key(r)
+        win = tk.Toplevel(self)
+        win.title("Rename device")
+        win.transient(self)
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{r.ip}   {r.mac or 'no MAC'}   {r.vendor}").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(frm, text="Name:").grid(row=1, column=0, sticky="w")
+        name_var = tk.StringVar(value=r.label)
+        name_entry = ttk.Entry(frm, textvariable=name_var, width=40)
+        name_entry.grid(row=1, column=1, sticky="we", pady=2)
+        ttk.Label(frm, text="Notes:").grid(row=2, column=0, sticky="nw")
+        notes = tk.Text(frm, width=40, height=4, wrap="word")
+        notes.insert("1.0", r.notes)
+        notes.grid(row=2, column=1, sticky="we", pady=2)
+        ttk.Label(frm, text=f"Detected name: {r.auto_name or '—'}", foreground="#666").grid(
+            row=3, column=1, sticky="w")
+
+        def save(_e=None):
+            label, text = name_var.get().strip(), notes.get("1.0", "end").strip()
+            self.db.set_label(key, label, text)
+            for other in self.results.values():
+                if other.alive and device_key(other) == key:
+                    other.label, other.notes = label, text
+                    self._upsert_row(other)
+            win.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Save", command=save).pack(side="right")
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right", padx=6)
+        name_entry.bind("<Return>", save)
+        win.bind("<Escape>", lambda e: win.destroy())
+        name_entry.focus_set()
+
+    def known_devices(self) -> None:
+        if self.db is None:
+            messagebox.showinfo("Known devices", "Device history is not available.")
+            return
+        win = tk.Toplevel(self)
+        win.title("Known devices")
+        win.geometry("1180x480")
+        win.transient(self)
+        cols = [("name", "Name", 200), ("status", "Status", 80), ("ip", "Last IP", 110),
+                ("mac", "MAC Address", 135), ("vendor", "Manufacturer", 180),
+                ("first", "First seen", 145), ("last", "Last seen", 145), ("notes", "Notes", 200)]
+        frm = ttk.Frame(win, padding=8)
+        frm.pack(fill="both", expand=True)
+        info = tk.StringVar()
+        ttk.Label(frm, textvariable=info).pack(anchor="w", pady=(0, 6))
+        tree = ttk.Treeview(frm, columns=[c[0] for c in cols], show="headings")
+        for cid, heading, width in cols:
+            tree.heading(cid, text=heading)
+            tree.column(cid, width=width, stretch=cid in ("name", "notes", "vendor"))
+        tree.tag_configure("down", foreground="#9a9a9a")
+        sb = ttk.Scrollbar(frm, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+
+        def load():
+            tree.delete(*tree.get_children())
+            online = {device_key(r) for r in self.results.values() if r.alive}
+            devices = self.db.all()
+            for d in devices:
+                up = d.key in online
+                tree.insert("", "end", iid=d.key, tags=() if up else ("down",), values=[
+                    d.label or d.last_name or "—", "Online" if up else "Offline",
+                    d.last_ip, d.mac, d.vendor, _fmt_time(d.first_seen),
+                    _fmt_time(d.last_seen), d.notes.replace("\n", " ")])
+            info.set(f"{len(devices)} devices remembered · {len(online)} online now. "
+                     "Devices are recognised by MAC address, so names follow them "
+                     "when their IP changes.")
+
+        def rename():
+            sel = tree.selection()
+            if not sel:
+                return
+            d = self.db.get(sel[0])
+            label = simpledialog.askstring("Rename", "Name for this device:",
+                                           initialvalue=d.label or d.last_name, parent=win)
+            if label is not None:
+                self.db.set_label(d.key, label.strip())
+                for r in self.results.values():
+                    if r.alive and device_key(r) == d.key:
+                        r.label = label.strip()
+                        self._upsert_row(r)
+                load()
+
+        def forget():
+            sel = tree.selection()
+            if sel and messagebox.askyesno(
+                    "Forget devices", f"Forget {len(sel)} device(s)? They will show as new "
+                    "the next time they are seen.", parent=win):
+                for key in sel:
+                    self.db.forget(key)
+                load()
+
+        btns = ttk.Frame(win, padding=(8, 0, 8, 8))
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+        ttk.Button(btns, text="Forget", command=forget).pack(side="right", padx=6)
+        ttk.Button(btns, text="Rename…", command=rename).pack(side="right")
+        tree.bind("<Double-1>", lambda e: rename())
+        tree.bind("<Delete>", lambda e: forget())
+        win.bind("<Escape>", lambda e: win.destroy())
+        load()
+
+    def _alert_new(self, devices: list[HostResult]) -> None:
+        self.bell()
+        win = tk.Toplevel(self)
+        win.title("New device on your network")
+        win.transient(self)
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{len(devices)} device(s) not seen before:",
+                  font=("TkDefaultFont", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        for r in devices[:15]:
+            parts = [r.ip, r.name or r.device, r.mac, r.vendor]
+            ttk.Label(frm, text="   ".join(p for p in parts if p)).pack(anchor="w")
+        if len(devices) > 15:
+            ttk.Label(frm, text=f"…and {len(devices) - 15} more").pack(anchor="w")
+
+        def show():
+            win.destroy()
+            self.tree.selection_set([r.ip for r in devices if self.tree.exists(r.ip)])
+            if devices and self.tree.exists(devices[0].ip):
+                self.tree.see(devices[0].ip)
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(btns, text="OK", command=win.destroy).pack(side="right")
+        ttk.Button(btns, text="Show in list", command=show).pack(side="right", padx=6)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.attributes("-topmost", True)
+        win.after(3000, lambda: win.winfo_exists() and win.attributes("-topmost", False))
+
+    # ------------------------------------------------------------ auto-rescan
+    def _schedule_auto_rescan(self) -> None:
+        self._cancel_auto_rescan()
+        minutes = self.auto_minutes.get()
+        if minutes > 0:
+            self.next_scan_at = time.monotonic() + minutes * 60
+            self.auto_job = self.after(minutes * 60 * 1000, self._auto_rescan)
+
+    def _cancel_auto_rescan(self) -> None:
+        if self.auto_job is not None:
+            self.after_cancel(self.auto_job)
+        self.auto_job, self.next_scan_at = None, None
+
+    def _auto_rescan(self) -> None:
+        self.auto_job, self.next_scan_at = None, None
+        if not (self.scan_thread and self.scan_thread.is_alive()):
+            self.start_scan()
+
+    def _auto_rescan_changed(self) -> None:
+        self._save_settings()
+        if self.scan_thread and self.scan_thread.is_alive():
+            return  # takes effect when the current scan ends
+        if self.auto_minutes.get() > 0 and self.results:
+            self._schedule_auto_rescan()
+        else:
+            self._cancel_auto_rescan()
+        self._tick(reschedule=False)
+
+    def _tick(self, reschedule: bool = True) -> None:
+        if self.next_scan_at is not None:
+            left = max(0, int(self.next_scan_at - time.monotonic()))
+            self.progress_text = f"Next scan in {left // 60}:{left % 60:02d}"
+        else:
+            self.progress_text = ""
+        alive = sum(r.alive for r in self.results.values())
+        shown = len(self.tree.get_children())
+        extra = f" · {self.progress_text}" if self.progress_text else ""
+        self.count_var.set(f"{alive} online · {shown} shown{extra}")
+        if reschedule:
+            self.after(1000, self._tick)
+
+    def set_snmp_community(self) -> None:
+        value = simpledialog.askstring(
+            "SNMP community", "SNMP community string (read-only). Most devices use 'public':",
+            initialvalue=self.snmp_community, parent=self)
+        if value:
+            self.snmp_community = value.strip()
+            self._save_settings()
+
+    # ---------------------------------------------------------------- columns
+    def _apply_columns(self) -> None:
+        self.tree["displaycolumns"] = [c[0] for c in COLUMNS if c[0] not in self.hidden_cols]
+
+    def _columns_changed(self) -> None:
+        self.hidden_cols = {cid for cid, var in self.col_vars.items() if not var.get()}
+        self._apply_columns()
+        self._save_settings()
 
     def export(self) -> None:
         rows = [self.results[i] for i in self.tree.get_children() if i in self.results]
@@ -632,7 +936,10 @@ class App(tk.Tk):
             "  printer.lan               hostname\n\n"
             "Ports: 22,80,443,8000-8100\n\n"
             "Tips: Enter/F5 starts or stops a scan, double-click a row for details, "
-            "right-click for actions, Ctrl+F to filter."))
+            "right-click for actions, F2 renames a device, Ctrl+K lists known devices, "
+            "Ctrl+F filters.\n\n"
+            "★ New marks devices seen for the first time. Turn on Options → Auto-rescan "
+            "to keep watching your network."))
 
     # ------------------------------------------------------------- settings
     def _load_settings(self) -> dict:
@@ -653,6 +960,10 @@ class App(tk.Tk):
             "timeout": timeout, "show_dead": self.show_dead.get(),
             "ping": self.opt_ping.get(), "dns": self.opt_dns.get(),
             "netbios": self.opt_netbios.get(), "mdns": self.opt_mdns.get(), "http": self.opt_http.get(),
+            "upnp": self.opt_upnp.get(), "snmp": self.opt_snmp.get(),
+            "snmp_community": self.snmp_community, "banners": self.opt_banners.get(),
+            "arp_requests": self.opt_arp.get(), "auto_rescan": self.auto_minutes.get(),
+            "alert_new": self.opt_alert.get(), "hidden_columns": sorted(self.hidden_cols),
             "history": hist[:10]})
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -663,7 +974,10 @@ class App(tk.Tk):
     def on_close(self) -> None:
         if self.scanner:
             self.scanner.stop()
+        self._cancel_auto_rescan()
         self._save_settings()
+        if self.db is not None:
+            self.db.close()
         self.destroy()
 
 

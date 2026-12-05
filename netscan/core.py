@@ -34,6 +34,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .discovery import (NO_BANNER_PORTS, grab_banner, send_arp, send_arp_available,
+                        snmp_query, upnp_discover)
+
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
 
@@ -82,11 +85,18 @@ def raise_fd_limit(target: int = 8192) -> None:
 # --------------------------------------------------------------------------
 # Results
 # --------------------------------------------------------------------------
+_OS_WORDS = (("ubuntu", "Linux (Ubuntu)"), ("raspbian", "Linux (Raspberry Pi OS)"),
+             ("debian", "Linux (Debian)"), ("fedora", "Linux (Fedora)"),
+             ("synology", "Linux (Synology)"), ("freebsd", "FreeBSD"),
+             ("cisco ios", "Cisco IOS"), ("routeros", "MikroTik RouterOS"),
+             ("darwin", "macOS"), ("mac os", "macOS"))
+
+
 @dataclass
 class HostResult:
     ip: str
     alive: bool = False
-    method: str = ""            # ICMP / TCP / ARP
+    method: str = ""            # ICMP / TCP / ARP / UPnP
     rtt_ms: float | None = None
     ttl: int | None = None
     hostname: str = ""
@@ -96,15 +106,57 @@ class HostResult:
     mac: str = ""
     vendor: str = ""
     open_ports: list[int] = field(default_factory=list)
+    services: dict[int, str] = field(default_factory=dict)   # port -> banner / server
     http_title: str = ""
+    upnp_name: str = ""
+    upnp_model: str = ""
+    upnp_manufacturer: str = ""
+    upnp_type: str = ""
+    upnp_server: str = ""
+    snmp_name: str = ""
+    snmp_descr: str = ""
+    snmp_location: str = ""
+    snmp_uptime: str = ""
+    # filled in from the device history (devices.py)
+    label: str = ""
+    notes: str = ""
+    first_seen: float | None = None
+    is_new: bool = False
+
+    @property
+    def auto_name(self) -> str:
+        """Best name discovered on the network."""
+        return (self.hostname or self.mdns or self.netbios or self.upnp_name
+                or self.snmp_name)
 
     @property
     def name(self) -> str:
-        return self.hostname or self.mdns or self.netbios
+        return self.label or self.auto_name
+
+    @property
+    def device(self) -> str:
+        """What the device says it is (UPnP model, SNMP description)."""
+        if self.upnp_name or self.upnp_model:
+            name, model = self.upnp_name, self.upnp_model
+            if name and model and model.lower() not in name.lower():
+                return f"{name} ({model})"
+            return name or model
+        if self.snmp_descr:
+            return self.snmp_descr[:100]
+        return ""
 
     @property
     def os_guess(self) -> str:
         ports = set(self.open_ports)
+        # Most reliable first: the device's own SNMP description, then UPnP, then banners.
+        sources = [self.snmp_descr, self.upnp_server, " ".join(self.services.values())]
+        for text in (t.lower() for t in sources if t):
+            if "windows" in text or "microsoft" in text:
+                return "Windows"
+            for word, label in _OS_WORDS:
+                if word in text:
+                    return label
+        evidence = " ".join(sources).lower()
         if ports & {445, 135, 3389} or self.netbios:
             if self.ttl is None or 65 <= self.ttl <= 128:
                 return "Windows"
@@ -114,6 +166,8 @@ class HostResult:
             return "macOS"
         if 9100 in ports or 631 in ports:
             return "Printer"
+        if "linux" in evidence:
+            return "Linux"
         if self.ttl is None:
             return ""
         if self.ttl <= 64:
@@ -124,12 +178,26 @@ class HostResult:
 
     @property
     def ports_text(self) -> str:
-        return ", ".join(f"{p}/{SERVICE_NAMES[p]}" if p in SERVICE_NAMES else str(p)
-                         for p in sorted(self.open_ports))
+        out = []
+        for p in sorted(self.open_ports):
+            text = f"{p}/{SERVICE_NAMES[p]}" if p in SERVICE_NAMES else str(p)
+            if self.services.get(p):
+                text += f" ({self.services[p]})"
+            out.append(text)
+        return ", ".join(out)
+
+    def merge_upnp(self, info) -> None:
+        self.upnp_name = info.friendly_name
+        self.upnp_model = info.model
+        self.upnp_manufacturer = info.manufacturer
+        self.upnp_type = info.device_type
+        self.upnp_server = info.server
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        d["services"] = {str(k): v for k, v in self.services.items()}
         d["name"] = self.name
+        d["device"] = self.device
         d["os_guess"] = self.os_guess
         return d
 
@@ -513,7 +581,8 @@ def mdns_name(ip: str, timeout: float = 1.0) -> str:
 _TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 
 
-def http_title(ip: str, port: int, timeout: float = 2.0) -> str:
+def http_info(ip: str, port: int, timeout: float = 2.0) -> tuple[str, str]:
+    """GET / and return (page title, Server header)."""
     scheme = HTTP_PORTS.get(port, "http")
     try:
         if scheme == "https":
@@ -524,17 +593,21 @@ def http_title(ip: str, port: int, timeout: float = 2.0) -> str:
         conn.request("GET", "/", headers={"User-Agent": "NetScan", "Connection": "close"})
         resp = conn.getresponse()
         body = resp.read(65536)
-        server = resp.getheader("Server", "")
+        server = " ".join((resp.getheader("Server", "") or "").split())[:80]
         conn.close()
     except (OSError, http.client.HTTPException, ValueError):
-        return ""
+        return "", ""
     m = _TITLE_RE.search(body)
+    title = ""
     if m:
         title = html.unescape(m.group(1).decode("utf-8", errors="ignore"))
         title = " ".join(title.split())[:120]
-        if title:
-            return title
-    return server[:120]
+    return title, server
+
+
+def http_title(ip: str, port: int, timeout: float = 2.0) -> str:
+    title, server = http_info(ip, port, timeout)
+    return title or server
 
 
 def wake_on_lan(mac: str, broadcast: str = "255.255.255.255", port: int = 9) -> None:
@@ -691,13 +764,27 @@ class ScanOptions:
     netbios: bool = True
     mdns: bool = True
     http_titles: bool = True
+    upnp: bool = True
+    snmp: bool = True
+    snmp_community: str = "public"
+    banners: bool = True
+    arp_requests: bool = True     # Windows: ask each LAN address for its MAC
+
+
+def _run_parallel(*fns: Callable[[], None]) -> None:
+    threads = [threading.Thread(target=f, daemon=True) for f in fns]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
 
 
 class Scanner:
     """Scan a list of IPs concurrently.
 
     on_result(HostResult) is called from worker threads for every host
-    (alive or not); on_progress(done, total) likewise.
+    (alive or not), and again for hosts that UPnP discovery adds details to
+    at the end of the scan; on_progress(done, total) likewise.
     """
 
     def __init__(self, targets: list[str], options: ScanOptions | None = None,
@@ -710,7 +797,9 @@ class Scanner:
         self._stop = threading.Event()
         self._done = 0
         self._lock = threading.Lock()
-        self._local_ips = {primary_ip()}
+        self._primary_ip = primary_ip()
+        self._local_ips = {self._primary_ip}
+        self._lan = local_networks() if (self.opt.arp_requests and send_arp_available()) else []
         raise_fd_limit()
 
     def stop(self) -> None:
@@ -720,12 +809,23 @@ class Scanner:
     def stopped(self) -> bool:
         return self._stop.is_set()
 
+    def _on_lan(self, ip: str) -> bool:
+        addr = ipaddress.IPv4Address(ip)
+        return any(addr in net for net in self._lan)
+
     def scan_host(self, ip: str) -> HostResult | None:
         if self._stop.is_set():
             return None
         opt = self.opt
         r = HostResult(ip=ip)
         timeout = opt.timeout_ms / 1000
+
+        # Windows: an ARP request runs alongside ping/TCP and finds silent devices.
+        arp_mac: list[str] = []
+        arp_thread = None
+        if self._lan and ip not in self._local_ips and self._on_lan(ip):
+            arp_thread = threading.Thread(target=lambda: arp_mac.append(send_arp(ip)), daemon=True)
+            arp_thread.start()
 
         if opt.use_ping:
             r.alive, r.rtt_ms, r.ttl = ping(ip, opt.timeout_ms)
@@ -742,31 +842,75 @@ class Scanner:
             r.rtt_ms = timing.get("first_ms")
         r.open_ports = [p for p, st in states.items() if st == "open"]
 
+        if arp_thread is not None:
+            arp_thread.join(max(timeout, 3.0))
         if ip in self._local_ips:
             r.mac = own_mac()
             r.alive, r.method = True, r.method or "local"
         else:
-            r.mac = arp_lookup(ip)
+            r.mac = (arp_mac[0] if arp_mac else "") or arp_lookup(ip)
             if r.mac and not r.alive:
                 r.alive, r.method = True, "ARP"  # firewalled host on the LAN
 
         if r.alive and not self._stop.is_set():
-            if opt.netbios:
-                r.netbios, r.workgroup, nb_mac = netbios_query(ip, min(timeout, 1.0))
-                if nb_mac and not r.mac:
-                    r.mac = nb_mac
-            if opt.resolve_names:
-                r.hostname = reverse_dns(ip)
-            if opt.mdns and not self._stop.is_set():
-                r.mdns = mdns_name(ip, min(timeout, 1.0))
-            r.vendor = vendor_for(r.mac)
-            if opt.http_titles:
-                for p in (80, 443, 8080, 8443, 8000):
-                    if p in r.open_ports:
-                        r.http_title = http_title(ip, p, max(timeout, 1.5))
-                        if r.http_title:
-                            break
+            self._enrich(r, timeout)
         return r
+
+    def _enrich(self, r: HostResult, timeout: float) -> None:
+        """Ask a live host for names and details, all protocols at once."""
+        opt, ip = self.opt, r.ip
+        short = min(timeout, 1.0)
+        tasks: list[Callable[[], None]] = []
+
+        def nb():
+            r.netbios, r.workgroup, nb_mac = netbios_query(ip, short)
+            if nb_mac and not r.mac:
+                r.mac = nb_mac
+
+        def dns():
+            r.hostname = reverse_dns(ip)
+
+        def md():
+            r.mdns = mdns_name(ip, short)
+
+        def snmp():
+            info = snmp_query(ip, opt.snmp_community, short)
+            r.snmp_name, r.snmp_descr = info.name, info.descr
+            r.snmp_location, r.snmp_uptime = info.location, info.uptime_text
+
+        def web():
+            for p in (80, 443, 8080, 8443, 8000):
+                if p in r.open_ports:
+                    title, server = http_info(ip, p, max(timeout, 1.5))
+                    if server:
+                        r.services[p] = server
+                    if title and not r.http_title:
+                        r.http_title = title
+            if not r.http_title:
+                r.http_title = next((r.services[p] for p in (80, 443, 8080, 8443, 8000)
+                                     if r.services.get(p)), "")
+
+        def banner(port: int):
+            def run():
+                text = grab_banner(ip, port, max(timeout, 1.5))
+                if text:
+                    r.services[port] = text
+            return run
+
+        if opt.netbios:
+            tasks.append(nb)
+        if opt.resolve_names:
+            tasks.append(dns)
+        if opt.mdns:
+            tasks.append(md)
+        if opt.snmp:
+            tasks.append(snmp)
+        if opt.http_titles:
+            tasks.append(web)
+        if opt.banners:
+            tasks += [banner(p) for p in r.open_ports if p not in NO_BANNER_PORTS]
+        _run_parallel(*tasks)
+        r.vendor = vendor_for(r.mac)
 
     def _task(self, ip: str) -> HostResult | None:
         try:
@@ -784,6 +928,14 @@ class Scanner:
 
     def run(self) -> list[HostResult]:
         results: list[HostResult] = []
+        upnp: dict = {}
+        upnp_thread = None
+        if self.opt.upnp:
+            upnp_thread = threading.Thread(
+                target=lambda: upnp.update(upnp_discover(3.0, self._primary_ip, self._stop)),
+                daemon=True)
+            upnp_thread.start()
+
         with cf.ThreadPoolExecutor(max_workers=max(1, self.opt.threads)) as ex:
             futures = [ex.submit(self._task, ip) for ip in self.targets]
             try:
@@ -800,6 +952,22 @@ class Scanner:
                 for other in futures:
                     other.cancel()
                 raise
+
+        if upnp_thread is not None:
+            upnp_thread.join(10)
+            if not self._stop.is_set():
+                by_ip = {r.ip: r for r in results}
+                for ip, info in upnp.items():
+                    r = by_ip.get(ip)
+                    if r is None:
+                        continue
+                    r.merge_upnp(info)
+                    if not r.alive:  # answered UPnP but nothing else
+                        r.alive, r.method = True, "UPnP"
+                        r.mac = r.mac or arp_lookup(ip)
+                        r.vendor = vendor_for(r.mac)
+                    if self.on_result:
+                        self.on_result(r)
         results.sort(key=lambda h: ipaddress.IPv4Address(h.ip))
         return results
 
@@ -807,8 +975,10 @@ class Scanner:
 # --------------------------------------------------------------------------
 # Export
 # --------------------------------------------------------------------------
-EXPORT_FIELDS = ["ip", "alive", "name", "hostname", "mdns", "netbios", "workgroup", "mac",
-                 "vendor", "rtt_ms", "ttl", "os_guess", "open_ports", "http_title", "method"]
+EXPORT_FIELDS = ["ip", "alive", "is_new", "name", "label", "device", "hostname", "mdns", "netbios",
+                 "workgroup", "mac", "vendor", "rtt_ms", "ttl", "os_guess", "open_ports",
+                 "services", "http_title", "upnp_name", "upnp_model", "upnp_manufacturer",
+                 "snmp_name", "snmp_descr", "snmp_location", "snmp_uptime", "notes", "method"]
 
 
 def export_csv(results: list[HostResult], path: str) -> None:
@@ -818,6 +988,7 @@ def export_csv(results: list[HostResult], path: str) -> None:
         for r in results:
             d = r.to_dict()
             d["open_ports"] = " ".join(map(str, r.open_ports))
+            d["services"] = "; ".join(f"{p}: {v}" for p, v in sorted(r.services.items()))
             w.writerow(d)
 
 
@@ -827,10 +998,10 @@ def export_json(results: list[HostResult], path: str) -> None:
 
 
 def export_html(results: list[HostResult], path: str) -> None:
-    cols = ["IP", "Name", "MAC", "Vendor", "Ping (ms)", "OS", "Open ports", "Web title"]
+    cols = ["IP", "Name", "Device", "MAC", "Vendor", "Ping (ms)", "OS", "Open ports", "Web title"]
     rows = []
     for r in results:
-        cells = [r.ip, r.name, r.mac, r.vendor,
+        cells = [r.ip, r.name, r.device, r.mac, r.vendor,
                  "" if r.rtt_ms is None else f"{r.rtt_ms:g}",
                  r.os_guess, r.ports_text, r.http_title]
         cls = "up" if r.alive else "down"

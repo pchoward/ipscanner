@@ -8,16 +8,18 @@ It runs on Windows, macOS and Linux, has a desktop GUI and a command-line mode, 
 
 | | |
 |---|---|
-| **Host discovery** | ICMP ping, parallel TCP probes (a "connection refused" reply also counts as a live host) and the ARP cache, so firewalled Windows PCs on your LAN still show up |
-| **Names** | Reverse DNS, Bonjour/mDNS names (iPhones, Macs, printers, Linux), and NetBIOS names plus the workgroup for Windows/Samba machines |
+| **Host discovery** | ICMP ping, parallel TCP probes (a "connection refused" reply also counts as a live host), the ARP cache, and on Windows direct ARP requests, so firewalled PCs and quiet IoT devices on your LAN still show up |
+| **Names** | Reverse DNS, Bonjour/mDNS names (iPhones, Macs, printers, Linux), NetBIOS names plus the workgroup for Windows/Samba machines, UPnP friendly names and SNMP system names |
+| **What the device is** | UPnP discovery: smart TVs, streamers, consoles, routers and media servers report their name and model ("Living Room TV (M55Q7-J01)"). SNMP: routers, switches, printers and NAS boxes report their description, location and uptime |
 | **MAC and manufacturer** | MAC from ARP or NetBIOS; vendor from the IEEE registry (offered on first launch, or Tools → Update MAC vendor database); flags randomized/private MACs |
-| **Port scan** | Any list or range of ports, all scanned at once per host with non-blocking sockets |
-| **Web titles** | Reads the `<title>` of web pages on HTTP(S) ports, so routers, NAS boxes and printers are easy to spot |
-| **OS guess** | Based on the TTL and the open ports |
-| **Actions** (right-click) | Open HTTP/HTTPS, browse SMB shares, RDP, SSH, continuous ping, traceroute, Wake-on-LAN, rescan, copy IP/name/MAC |
-| **Table** | Live results, click a header to sort, filter box (Ctrl+F), show/hide offline hosts, double-click for details |
+| **Ports and services** | Any list or range of ports, scanned at once per host; service versions read from the banner ("22/SSH (OpenSSH 9.6p1 Ubuntu)", MySQL, FTP, mail, VNC) and web server headers |
+| **OS guess** | From SNMP, UPnP and service banners when available, otherwise TTL and open ports |
+| **Device history** | Every device is remembered by MAC address (`~/.netscan/devices.db`). Rename devices and add notes (F2); names follow a device when its IP changes. Tools → Known devices (Ctrl+K) lists everything ever seen, online or not |
+| **New-device alerts** | Devices seen for the first time are highlighted ★ New. Turn on Options → Auto-rescan (every 1–60 minutes) and NetScan pops up an alert when something new joins |
+| **Actions** (right-click) | Rename, open HTTP/HTTPS, browse SMB shares, RDP, SSH, continuous ping, traceroute, Wake-on-LAN, rescan, copy IP/name/MAC |
+| **Table** | Live results, click a header to sort, filter box (Ctrl+F), show/hide offline hosts, choose columns (View → Columns), double-click for full details |
 | **Export** | CSV, JSON or an HTML report |
-| **Remembers** | Your last range, ports and options, plus range history (`~/.netscan/settings.json`) |
+| **Remembers** | Your last range, ports, options and columns, plus range history (`~/.netscan/settings.json`) |
 
 ## Run it
 
@@ -37,6 +39,7 @@ python -m netscan 10.0.0.1-50 -p 22,80,443,8000-8100 -o hosts.html
 python -m netscan 192.168.1.0/24 -a -o all.csv     # include offline hosts
 python -m netscan --list-networks          # show detected local networks
 python -m netscan --update-vendors         # download the IEEE MAC vendor list (~3 MB)
+python -m netscan --watch 5               # rescan every 5 minutes, report new devices
 python -m netscan --wol AA:BB:CC:DD:EE:FF  # Wake-on-LAN
 python -m netscan --help
 ```
@@ -84,12 +87,17 @@ The program ends up in `dist/`. Build on each OS you want to ship to.
   built-in vendors are recognised (VMware, VirtualBox, Raspberry Pi, and so on).
 - **Speed:** a /24 takes about 5–10 s with the defaults. Raise the thread count for big
   ranges, or lower the timeout on fast LANs.
+- **SNMP** uses the read-only community `public` by default; change it under Options → SNMP
+  community. NetScan only reads, it never changes device settings.
 - Only scan networks you own or are allowed to scan.
 
 ## Layout
 
 ```
-netscan/core.py   scanning engine (discovery, ports, ARP, NetBIOS, DNS, vendors, export)
-netscan/gui.py    Tkinter desktop app
-netscan/cli.py    command-line interface
+netscan/core.py       scanning engine (ping, ports, ARP, NetBIOS, DNS, mDNS, vendors, export)
+netscan/discovery.py  UPnP/SSDP, SNMP, service banners, Windows ARP requests
+netscan/devices.py    device history (SQLite)
+netscan/gui.py        Tkinter desktop app
+netscan/cli.py        command-line interface
+tests/                python -m unittest discover -s tests
 ```
