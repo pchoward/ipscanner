@@ -51,7 +51,17 @@ pip install .
 
 That gives you `netscan` (CLI) and `netscan-gui` (GUI).
 
-### Build a standalone .exe / app (optional)
+### Download a ready-made .exe / app
+
+Every push builds Windows, macOS and Linux versions on GitHub Actions. Open the
+repository's **Actions** tab, click the latest *Build executables* run, and download
+`NetScan-windows` (or `-macos` / `-linux`) under **Artifacts**. Push a tag such as `v1.0.0`
+to publish them as a GitHub Release.
+
+Each download contains `NetScan` (the GUI) and `netscan-cli` (the command line).
+Windows SmartScreen may warn that the app is unsigned: click *More info → Run anyway*.
+
+### Build a standalone .exe / app yourself (optional)
 
 ```bash
 pip install pyinstaller

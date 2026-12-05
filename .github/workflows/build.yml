@@ -1,0 +1,73 @@
+name: Build executables
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: macos-latest
+            name: macos
+          - os: ubuntu-latest
+            name: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build GUI app
+        run: pyinstaller --noconfirm --onefile --windowed --name NetScan netscan.pyw
+
+      - name: Build command-line tool
+        run: pyinstaller --noconfirm --onefile --console --name netscan-cli netscan_cli.py
+
+      - name: Smoke test
+        run: dist/netscan-cli --version
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p out
+          cd dist
+          if [ "${{ matrix.name }}" = "windows" ]; then
+            7z a ../out/NetScan-windows.zip NetScan.exe netscan-cli.exe
+          elif [ "${{ matrix.name }}" = "macos" ]; then
+            zip -r -y ../out/NetScan-macos.zip NetScan.app netscan-cli
+          else
+            tar czf ../out/NetScan-linux.tar.gz NetScan netscan-cli
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetScan-${{ matrix.name }}
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
