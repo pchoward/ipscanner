@@ -39,7 +39,25 @@ jobs:
         run: pyinstaller --noconfirm --onefile --console --name netscan-cli netscan_cli.py
 
       - name: Smoke test
-        run: dist/netscan-cli --version
+        shell: bash
+        run: |
+          set -x
+          dist/netscan-cli --version
+          dist/netscan-cli --list-networks
+          dist/netscan-cli 127.0.0.1 -p 22,80,135,445 -a -o scan.json
+          cat scan.json
+          grep -q '"alive": true' scan.json
+          dist/netscan-cli --update-vendors
+          python -c "import sys; sys.path.insert(0, '.'); from netscan.core import vendor_for as v; n = v('00:00:0C:00:00:01'); print(n); assert 'Cisco' in n"
+
+      - name: GUI starts
+        if: matrix.name != 'linux'
+        shell: bash
+        run: |
+          if [ "${{ matrix.name }}" = "macos" ]; then app=dist/NetScan.app/Contents/MacOS/NetScan; else app=dist/NetScan.exe; fi
+          "$app" & pid=$!
+          sleep 10
+          kill -0 $pid && echo "GUI is running" && kill $pid
 
       - name: Package
         shell: bash

@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -617,6 +618,32 @@ def _manuf_to_csv(text: str) -> bytes:
     return out.getvalue().encode("utf-8")
 
 
+def _macos_ssl_context() -> ssl.SSLContext | None:
+    """python.org builds on macOS ship without CA certificates until the user
+    runs 'Install Certificates.command'; borrow the system keychain's roots."""
+    if not IS_MAC:
+        return None
+    pem = _run(["security", "find-certificate", "-a", "-p",
+                "/System/Library/Keychains/SystemRootCertificates.keychain"], timeout=15)
+    if "BEGIN CERTIFICATE" not in pem:
+        return None
+    ctx = ssl.create_default_context()
+    ctx.load_verify_locations(cadata=pem)
+    return ctx
+
+
+def _download(req: urllib.request.Request, timeout: float) -> bytes:
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.URLError as e:
+        ctx = _macos_ssl_context() if isinstance(e.reason, ssl.SSLError) else None
+        if ctx is None:
+            raise
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.read()
+
+
 def update_oui_db(urls: Iterable[str] = OUI_URLS, timeout: float = 60) -> int:
     """Download the MAC vendor registry (~3 MB). Returns number of vendors.
 
@@ -628,8 +655,7 @@ def update_oui_db(urls: Iterable[str] = OUI_URLS, timeout: float = 60) -> int:
         try:
             req = urllib.request.Request(url, headers={
                 "User-Agent": "Mozilla/5.0 (compatible; NetScan)", "Accept": "*/*"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read()
+            data = _download(req, timeout)
             if b"Assignment" in data[:300]:
                 pass  # IEEE CSV
             elif b"\t" in data[:5000]:
