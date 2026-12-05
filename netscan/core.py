@@ -849,6 +849,14 @@ class Scanner:
             r.alive, r.method = True, r.method or "local"
         else:
             r.mac = (arp_mac[0] if arp_mac else "") or arp_lookup(ip)
+            if r.mac and opt.use_ping and r.ttl is None and not self._stop.is_set():
+                # The device answered ARP but not the first ping. Pinging while the
+                # MAC lookup is still in progress (or a device waking from power
+                # save) can lose that ping, so try once more now the MAC is known.
+                ok, rtt, ttl = ping(ip, opt.timeout_ms)
+                if ok:
+                    r.rtt_ms, r.ttl = rtt, ttl
+                    r.alive, r.method = True, r.method if r.alive else "ICMP"
             if r.mac and not r.alive:
                 r.alive, r.method = True, "ARP"  # firewalled host on the LAN
 

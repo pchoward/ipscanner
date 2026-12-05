@@ -189,6 +189,27 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(states.get(closed_port), "closed")
         self.assertIn("first_ms", timing)
 
+    def test_ping_retried_after_arp(self):
+        """A device that answers ARP but loses the first ping gets pinged again."""
+        calls = []
+
+        def fake_ping(ip, timeout_ms=1000):
+            calls.append(ip)
+            return (False, None, None) if len(calls) == 1 else (True, 4.0, 64)
+
+        saved = core.ping, core.tcp_scan, core.arp_lookup
+        core.ping, core.tcp_scan = fake_ping, lambda *a, **k: {}
+        core.arp_lookup = lambda ip: "AA:BB:CC:DD:EE:01"
+        try:
+            opts = core.ScanOptions(netbios=False, resolve_names=False, mdns=False, snmp=False,
+                                    http_titles=False, banners=False, upnp=False,
+                                    arp_requests=False)
+            r = core.Scanner(["10.0.0.5"], opts).scan_host("10.0.0.5")
+        finally:
+            core.ping, core.tcp_scan, core.arp_lookup = saved
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((r.alive, r.rtt_ms, r.ttl, r.method), (True, 4.0, 64, "ICMP"))
+
     @unittest.skipUnless(discovery.send_arp_available(), "Windows only")
     def test_send_arp(self):
         # Asking for our own address must return our own MAC.
