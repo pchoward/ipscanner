@@ -9,8 +9,8 @@ It runs on Windows, macOS and Linux, has a desktop GUI and a command-line mode, 
 | | |
 |---|---|
 | **Host discovery** | ICMP ping, parallel TCP probes (a "connection refused" reply also counts as a live host) and the ARP cache, so firewalled Windows PCs on your LAN still show up |
-| **Names** | Reverse DNS and NetBIOS names, plus the workgroup for Windows/Samba machines |
-| **MAC and manufacturer** | MAC from ARP or NetBIOS; vendor from the IEEE registry (Tools → Update MAC vendor database); flags randomized/private MACs |
+| **Names** | Reverse DNS, Bonjour/mDNS names (iPhones, Macs, printers, Linux), and NetBIOS names plus the workgroup for Windows/Samba machines |
+| **MAC and manufacturer** | MAC from ARP or NetBIOS; vendor from the IEEE registry (offered on first launch, or Tools → Update MAC vendor database); flags randomized/private MACs |
 | **Port scan** | Any list or range of ports, all scanned at once per host with non-blocking sockets |
 | **Web titles** | Reads the `<title>` of web pages on HTTP(S) ports, so routers, NAS boxes and printers are easy to spot |
 | **OS guess** | Based on the TTL and the open ports |

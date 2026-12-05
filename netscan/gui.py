@@ -14,7 +14,7 @@ import webbrowser
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import __version__
-from .core import (DATA_DIR, DEFAULT_PORTS, HTTP_PORTS, IS_MAC, IS_WIN, HostResult,
+from .core import (DATA_DIR, DEFAULT_PORTS, OUI_CACHE, HTTP_PORTS, IS_MAC, IS_WIN, HostResult,
                    ScanOptions, Scanner, default_range, export, local_networks,
                    oui_db_size, parse_ports, parse_targets, update_oui_db, wake_on_lan)
 
@@ -118,6 +118,20 @@ class App(tk.Tk):
         self.bind("<Control-f>", lambda e: (self.filter_entry.focus_set(), "break"))
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._drain_events)
+        self.after(700, self._offer_vendor_db)
+
+    def _offer_vendor_db(self) -> None:
+        if OUI_CACHE.exists() or self.settings.get("oui_declined"):
+            return
+        if messagebox.askyesno(
+                "Manufacturer names",
+                "Download the official MAC vendor list (about 3 MB, from ieee.org) so "
+                "NetScan can show who made each device?\n\n"
+                "You can do this later from Tools → Update MAC vendor database.", parent=self):
+            self.update_vendors()
+        else:
+            self.settings["oui_declined"] = True
+            self._save_settings()
 
     # ------------------------------------------------------------------ UI
     def _style(self) -> None:
@@ -146,10 +160,13 @@ class App(tk.Tk):
         self.opt_ping = tk.BooleanVar(value=self.settings.get("ping", True))
         self.opt_dns = tk.BooleanVar(value=self.settings.get("dns", True))
         self.opt_netbios = tk.BooleanVar(value=self.settings.get("netbios", True))
+        self.opt_mdns = tk.BooleanVar(value=self.settings.get("mdns", True))
         self.opt_http = tk.BooleanVar(value=self.settings.get("http", True))
         s.add_checkbutton(label="ICMP ping", variable=self.opt_ping)
         s.add_checkbutton(label="Resolve DNS names", variable=self.opt_dns)
         s.add_checkbutton(label="NetBIOS names (Windows hosts)", variable=self.opt_netbios)
+        s.add_checkbutton(label="Bonjour/mDNS names (Apple, printers, Linux)",
+                          variable=self.opt_mdns)
         s.add_checkbutton(label="Fetch web page titles", variable=self.opt_http)
         s.add_separator()
         s.add_command(label="Restore default ports", command=lambda: self.ports_var.set(
@@ -287,7 +304,7 @@ class App(tk.Tk):
             threads=max(1, int(self.threads_var.get())),
             timeout_ms=max(50, int(self.timeout_var.get())),
             use_ping=self.opt_ping.get(), resolve_names=self.opt_dns.get(),
-            netbios=self.opt_netbios.get(), http_titles=self.opt_http.get())
+            netbios=self.opt_netbios.get(), mdns=self.opt_mdns.get(), http_titles=self.opt_http.get())
 
     def start_scan(self, targets: list[str] | None = None) -> None:
         try:
@@ -546,6 +563,7 @@ class App(tk.Tk):
         lines = [
             ("Status", "Online" if r.alive else "Offline"),
             ("Detected via", r.method), ("IP address", r.ip), ("DNS name", r.hostname),
+            ("Bonjour name", r.mdns),
             ("NetBIOS name", r.netbios), ("Workgroup", r.workgroup), ("MAC address", r.mac),
             ("Manufacturer", r.vendor),
             ("Ping", "" if r.rtt_ms is None else f"{r.rtt_ms:g} ms"),
@@ -634,7 +652,7 @@ class App(tk.Tk):
             "range": rng, "ports": self.ports_var.get(), "threads": threads,
             "timeout": timeout, "show_dead": self.show_dead.get(),
             "ping": self.opt_ping.get(), "dns": self.opt_dns.get(),
-            "netbios": self.opt_netbios.get(), "http": self.opt_http.get(),
+            "netbios": self.opt_netbios.get(), "mdns": self.opt_mdns.get(), "http": self.opt_http.get(),
             "history": hist[:10]})
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)

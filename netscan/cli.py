@@ -7,7 +7,7 @@ import threading
 import time
 
 from . import __version__
-from .core import (DEFAULT_PORTS, ScanOptions, Scanner, default_range, export,
+from .core import (DEFAULT_PORTS, OUI_CACHE, ScanOptions, Scanner, default_range, export,
                    local_networks, parse_ports, parse_targets, update_oui_db, wake_on_lan)
 
 
@@ -27,6 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-ping", action="store_true", help="skip ICMP, use TCP/ARP only")
     p.add_argument("--no-dns", action="store_true", help="skip reverse DNS")
     p.add_argument("--no-netbios", action="store_true", help="skip NetBIOS name queries")
+    p.add_argument("--no-mdns", action="store_true", help="skip Bonjour/mDNS name queries")
     p.add_argument("--no-http", action="store_true", help="skip fetching web page titles")
     p.add_argument("-o", "--output", help="save results (.csv, .json or .html)")
     p.add_argument("--gui", action="store_true", help="open the graphical interface")
@@ -55,7 +56,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.update_vendors:
         print("Downloading IEEE OUI database...", flush=True)
-        n = update_oui_db()
+        try:
+            n = update_oui_db()
+        except Exception as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
         print(f"Saved {n} vendors.")
         return 0
     if args.wol:
@@ -72,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     opts = ScanOptions(ports=ports, threads=args.threads, timeout_ms=args.timeout,
                        use_ping=not args.no_ping, resolve_names=not args.no_dns,
-                       netbios=not args.no_netbios, http_titles=not args.no_http)
+                       netbios=not args.no_netbios, mdns=not args.no_mdns, http_titles=not args.no_http)
 
     widths = [15, 28, 17, 24, 7, 16, 40]
     header = ["IP", "Name", "MAC", "Vendor", "Ping", "OS guess", "Open ports"]
@@ -114,6 +119,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n{len(alive)} host(s) up out of {len(targets)} scanned "
           f"in {time.monotonic() - start:.1f}s", file=sys.stderr)
 
+    if alive and not OUI_CACHE.exists():
+        print("Tip: run 'netscan --update-vendors' once to show device manufacturers.",
+              file=sys.stderr)
     if args.output:
         export(results if args.all else alive, args.output)
         print(f"Saved to {args.output}", file=sys.stderr)

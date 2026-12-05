@@ -12,6 +12,7 @@ import csv
 import errno
 import html
 import http.client
+import io
 import ipaddress
 import json
 import math
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -36,7 +38,10 @@ IS_MAC = sys.platform == "darwin"
 
 DATA_DIR = Path.home() / ".netscan"
 OUI_CACHE = DATA_DIR / "oui.csv"
-OUI_URL = "https://standards-oui.ieee.org/oui/oui.csv"
+OUI_URLS = (
+    "https://standards-oui.ieee.org/oui/oui.csv",
+    "https://www.wireshark.org/download/automated/data/manuf",
+)
 
 # Ports probed on every host to decide whether it is alive (a "connection
 # refused" answer also proves the host exists).
@@ -84,6 +89,7 @@ class HostResult:
     rtt_ms: float | None = None
     ttl: int | None = None
     hostname: str = ""
+    mdns: str = ""
     netbios: str = ""
     workgroup: str = ""
     mac: str = ""
@@ -93,7 +99,7 @@ class HostResult:
 
     @property
     def name(self) -> str:
-        return self.hostname or self.netbios
+        return self.hostname or self.mdns or self.netbios
 
     @property
     def os_guess(self) -> str:
@@ -298,12 +304,20 @@ def ping(ip: str, timeout_ms: int = 1000) -> tuple[bool, float | None, int | Non
     return True, rtt, int(ttl_m.group(1))
 
 
-def tcp_scan(ip: str, ports: Iterable[int], timeout: float = 1.0) -> dict[int, str]:
+def tcp_scan(ip: str, ports: Iterable[int], timeout: float = 1.0,
+             timing: dict | None = None) -> dict[int, str]:
     """Connect to many ports at once (non-blocking). Returns {port: 'open'|'closed'}.
 
-    Ports that time out / are filtered are left out.
+    Ports that time out / are filtered are left out. If ``timing`` is given,
+    timing['first_ms'] is set to the delay until the host's first reply.
     """
     result: dict[int, str] = {}
+    t0 = time.perf_counter()
+
+    def mark() -> None:
+        if timing is not None and "first_ms" not in timing and result:
+            timing["first_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
     sel = selectors.DefaultSelector()
     pending = 0
     try:
@@ -317,12 +331,14 @@ def tcp_scan(ip: str, ports: Iterable[int], timeout: float = 1.0) -> dict[int, s
             if err == 0:
                 result[port] = "open"
                 s.close()
+                mark()
             elif err in _IN_PROGRESS:
                 sel.register(s, selectors.EVENT_WRITE, port)
                 pending += 1
             else:
                 if err in _REFUSED:
                     result[port] = "closed"
+                    mark()
                 s.close()
         deadline = time.monotonic() + timeout
         while pending:
@@ -336,6 +352,7 @@ def tcp_scan(ip: str, ports: Iterable[int], timeout: float = 1.0) -> dict[int, s
                     result[port] = "open"
                 elif err in _REFUSED:
                     result[port] = "closed"
+                mark()
                 sel.unregister(s)
                 s.close()
                 pending -= 1
@@ -431,6 +448,67 @@ def reverse_dns(ip: str) -> str:
         return ""
 
 
+def _dns_read_name(data: bytes, off: int) -> tuple[str, int]:
+    """Read a (possibly compressed) DNS name. Returns (name, offset after it)."""
+    labels: list[str] = []
+    end = None
+    for _ in range(128):
+        length = data[off]
+        if length == 0:
+            off += 1
+            break
+        if length & 0xC0 == 0xC0:  # compression pointer
+            if end is None:
+                end = off + 2
+            off = ((length & 0x3F) << 8) | data[off + 1]
+            continue
+        labels.append(data[off + 1:off + 1 + length].decode("utf-8", errors="ignore"))
+        off += 1 + length
+    else:
+        raise ValueError("DNS name loop")
+    return ".".join(labels), (end if end is not None else off)
+
+
+def mdns_name(ip: str, timeout: float = 1.0) -> str:
+    """Ask the host itself for its Bonjour/mDNS name (e.g. 'Johns-iPhone.local').
+
+    Sends a unicast PTR query to UDP/5353, which Apple devices, printers,
+    Chromecasts, and Linux machines running Avahi usually answer.
+    """
+    rev = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+    qname = b"".join(bytes([len(x)]) + x.encode() for x in rev.split(".")) + b"\x00"
+    tid = os.urandom(2)
+    query = tid + b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x0c\x00\x01"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(query, (ip, 5353))
+        data, addr = s.recvfrom(4096)
+    except OSError:
+        return ""
+    finally:
+        s.close()
+    try:
+        if addr[0] != ip or len(data) < 12 or not data[2] & 0x80:
+            return ""
+        qd, an = struct.unpack(">HH", data[4:8])
+        off = 12
+        for _ in range(qd):
+            _, off = _dns_read_name(data, off)
+            off += 4
+        for _ in range(an):
+            _, off = _dns_read_name(data, off)
+            rtype, _cls, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+            off += 10
+            if rtype == 12:  # PTR
+                name, _ = _dns_read_name(data, off)
+                return name.rstrip(".")
+            off += rdlen
+    except (IndexError, ValueError, struct.error):
+        pass
+    return ""
+
+
 _TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
 
 
@@ -519,15 +597,53 @@ def oui_db_size() -> int:
     return len(_load_oui())
 
 
-def update_oui_db(url: str = OUI_URL, timeout: float = 60) -> int:
-    """Download the IEEE OUI registry (~3 MB). Returns number of vendors."""
+def _manuf_to_csv(text: str) -> bytes:
+    """Convert Wireshark's 'manuf' file to the IEEE CSV layout used for the cache."""
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Registry", "Assignment", "Organization Name"])
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        prefix = cols[0].strip()
+        if "/" in prefix or len(cols) < 2:  # skip sub-allocated /28, /36 blocks
+            continue
+        hexs = re.sub(r"[^0-9A-Fa-f]", "", prefix)
+        if len(hexs) != 6:
+            continue
+        name = (cols[2] if len(cols) > 2 and cols[2].strip() else cols[1]).strip()
+        w.writerow(["MA-L", hexs.upper(), name])
+    return out.getvalue().encode("utf-8")
+
+
+def update_oui_db(urls: Iterable[str] = OUI_URLS, timeout: float = 60) -> int:
+    """Download the MAC vendor registry (~3 MB). Returns number of vendors.
+
+    Tries the IEEE registry first, then Wireshark's copy of it.
+    """
     global _oui_db
+    errors = []
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (compatible; NetScan)", "Accept": "*/*"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+            if b"Assignment" in data[:300]:
+                pass  # IEEE CSV
+            elif b"\t" in data[:5000]:
+                data = _manuf_to_csv(data.decode("utf-8", errors="ignore"))
+            else:
+                raise ValueError("unexpected file format")
+            if data.count(b"\n") < 1000:
+                raise ValueError("file too small")
+            break
+        except Exception as e:  # try the next source
+            errors.append(f"{urllib.parse.urlsplit(url).hostname}: {e}")
+    else:
+        raise RuntimeError("Could not download the vendor list (" + "; ".join(errors) + ")")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 NetScan"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
-    if b"Assignment" not in data[:200]:
-        raise ValueError("Unexpected response from OUI server")
     tmp = OUI_CACHE.with_suffix(".tmp")
     tmp.write_bytes(data)
     tmp.replace(OUI_CACHE)
@@ -547,6 +663,7 @@ class ScanOptions:
     use_ping: bool = True
     resolve_names: bool = True
     netbios: bool = True
+    mdns: bool = True
     http_titles: bool = True
 
 
@@ -592,11 +709,11 @@ class Scanner:
             return None
 
         ports = sorted(set(opt.ports) | set(PROBE_PORTS))
-        t0 = time.perf_counter()
-        states = tcp_scan(ip, ports, timeout)
+        timing: dict = {}
+        states = tcp_scan(ip, ports, timeout, timing)
         if states and not r.alive:
             r.alive, r.method = True, "TCP"
-            r.rtt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            r.rtt_ms = timing.get("first_ms")
         r.open_ports = [p for p, st in states.items() if st == "open"]
 
         if ip in self._local_ips:
@@ -614,6 +731,8 @@ class Scanner:
                     r.mac = nb_mac
             if opt.resolve_names:
                 r.hostname = reverse_dns(ip)
+            if opt.mdns and not self._stop.is_set():
+                r.mdns = mdns_name(ip, min(timeout, 1.0))
             r.vendor = vendor_for(r.mac)
             if opt.http_titles:
                 for p in (80, 443, 8080, 8443, 8000):
@@ -662,7 +781,7 @@ class Scanner:
 # --------------------------------------------------------------------------
 # Export
 # --------------------------------------------------------------------------
-EXPORT_FIELDS = ["ip", "alive", "name", "hostname", "netbios", "workgroup", "mac",
+EXPORT_FIELDS = ["ip", "alive", "name", "hostname", "mdns", "netbios", "workgroup", "mac",
                  "vendor", "rtt_ms", "ttl", "os_guess", "open_ports", "http_title", "method"]
 
 
