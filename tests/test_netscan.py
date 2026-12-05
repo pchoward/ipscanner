@@ -117,6 +117,7 @@ class UpnpTests(unittest.TestCase):
             info = discovery.fetch_upnp_description(f"http://127.0.0.1:{srv.server_port}/d.xml")
         finally:
             srv.shutdown()
+            srv.server_close()
         self.assertEqual(info.friendly_name, "Living Room TV")
         self.assertEqual(info.model, "M55Q7-J01")
         self.assertEqual(info.device_type, "MediaRenderer")
@@ -181,7 +182,8 @@ class NetworkTests(unittest.TestCase):
         closed_port = tmp.getsockname()[1]
         tmp.close()
         timing = {}
-        states = tcp_scan("127.0.0.1", [open_port, closed_port], 2.0, timing)
+        # Windows retries a refused connection for ~2 s before reporting it.
+        states = tcp_scan("127.0.0.1", [open_port, closed_port], 5.0, timing)
         srv.close()
         self.assertEqual(states.get(open_port), "open")
         self.assertEqual(states.get(closed_port), "closed")
